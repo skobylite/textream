@@ -14,6 +14,8 @@ class ExternalDisplayController {
     private var cancellables = Set<AnyCancellable>()
     let overlayContent = OverlayContent()
 
+    var isShowing: Bool { panel != nil }
+
     /// Find the target external screen based on saved screen ID, or first non-main screen
     func targetScreen() -> NSScreen? {
         let settings = NotchSettings.shared
@@ -136,6 +138,15 @@ struct ExternalDisplayView: View {
     // Timer-based scroll for classic & silence-paused modes. The position
     // itself is scrollProgress, shared with the overlay.
     @State private var scrollHoldID = UUID()
+    // Timer-based scroll for classic & silence-paused modes
+    private var timerWordProgress: Double {
+        get { speechRecognizer.playback.wordProgress }
+        nonmutating set { speechRecognizer.playback.wordProgress = newValue }
+    }
+    private var isUserScrolling: Bool {
+        get { speechRecognizer.playback.isUserScrolling }
+        nonmutating set { speechRecognizer.playback.isUserScrolling = newValue }
+    }
     @State private var countdownRemaining: Int = 0
     @State private var countdownTimer: Timer? = nil
     private let scrollTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
@@ -239,7 +250,7 @@ struct ExternalDisplayView: View {
                 SpeechScrollView(
                     words: words,
                     highlightedCharCount: effectiveCharCount,
-                    font: .systemFont(ofSize: fontSize, weight: .semibold),
+                    font: NotchSettings.shared.fontFamilyPreset.font(size: fontSize),
                     highlightColor: NotchSettings.shared.fontColorPreset.color,
                     cueColor: NotchSettings.shared.cueColorPreset.color,
                     cueUnreadOpacity: NotchSettings.shared.cueBrightness.unreadOpacity,
@@ -247,8 +258,9 @@ struct ExternalDisplayView: View {
                     onWordTap: { charOffset in
                         if listeningMode == .wordTracking {
                             speechRecognizer.jumpTo(charOffset: charOffset)
+                            speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                         } else {
-                            scrollProgress.jump(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
+                            speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                         }
                     },
                     onManualScroll: { scrolling, newProgress in
@@ -262,13 +274,16 @@ struct ExternalDisplayView: View {
                     smoothWordProgress: scrollProgress.wordProgress,
                     isListening: isEffectivelyListening,
                     readingPosition: NotchSettings.shared.readingPosition,
-                paragraphBreakBeforeWordIndices: NotchSettings.shared.showParagraphDividers
-                    ? content.paragraphBreakBeforeWordIndices
-                    : [],
-                sharedProgress: scrollProgress
-            )
-            .id(content.currentPageIndex)
-            .padding(.horizontal, hPad)
+                    centerSmoothScrolling: true,
+                    navigationRevision: speechRecognizer.playback.positionRevision,
+                    handlesNavigation: { !handlesAutoNextPage || !TextreamService.shared.externalDisplayController.isShowing },
+                    paragraphBreakBeforeWordIndices: NotchSettings.shared.showParagraphDividers
+                        ? content.paragraphBreakBeforeWordIndices
+                        : [],
+                    sharedProgress: scrollProgress
+                )
+                .id(content.currentPageIndex)
+                .padding(.horizontal, hPad)
 
                 Spacer().frame(height: 20)
 
@@ -292,6 +307,8 @@ struct ExternalDisplayView: View {
                     } else {
                         Spacer()
                     }
+
+                    PrompterNavigationControls(size: 40)
 
                     if listeningMode != .classic {
                         Button {

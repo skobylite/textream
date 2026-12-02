@@ -97,7 +97,7 @@ check("the fallback turns the model off and starts today's engine",
 // It runs only for the model, only after the audio started, and it stops
 // at each cleanup and after a session change.
 check("the audio watch starts only for the model, and the 55 s timer only for today's engine",
-      hasLines(begin, ["if requiresSpeechRecognition && model == nil && !onDeviceRecognition {",
+      hasLines(begin, ["} else if requiresSpeechRecognition && model == nil && !onDeviceRecognition {",
                        "startPreemptiveTimer()",
                        "} else if model != nil {",
                        "startAudioWatch()",

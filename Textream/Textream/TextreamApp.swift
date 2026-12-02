@@ -7,6 +7,7 @@
 
 import SwiftUI
 import OSLog
+import TranscribeCpp
 
 extension Notification.Name {
     static let openSettings = Notification.Name("openSettings")
@@ -22,11 +23,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         subsystem: Bundle.main.bundleIdentifier ?? "dev.fka.textream",
         category: "AppLifecycle"
     )
-
-    func applicationWillTerminate(_ notification: Notification) {
-        TextreamService.shared.saveDraft()
-        ScriptQueue.shared.syncEdits()   // flush vault edits before dying
-    }
 
     func applicationWillResignActive(_ notification: Notification) {
         TextreamService.shared.saveDraft()
@@ -49,6 +45,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = TextreamService.shared
         NSUpdateDynamicServices()
+
+        // Route native transcribe.cpp diagnostics to the system log. ggml emits
+        // verbose per-kernel detail at info level; keep only warnings/errors.
+        let logSubsystem = Bundle.main.bundleIdentifier ?? "dev.fka.textream"
+        Transcribe.setLogHandler { level, message in
+            guard level == .warn || level == .error else { return }
+            let logger = Logger(subsystem: logSubsystem, category: "LocalSpeech")
+            if level == .error {
+                logger.error("\(message, privacy: .public)")
+            } else {
+                logger.warning("\(message, privacy: .public)")
+            }
+        }
 
         if TextreamService.shared.launchedExternally {
             TextreamService.shared.hideMainWindow()
@@ -115,6 +124,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "Blocked external quit while teleprompter is active; senderPID=\(senderPID, privacy: .public) sender=\(senderName, privacy: .public) bundleIdentifier=\(senderBundleIdentifier, privacy: .public)"
         )
         return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Release the local model while the process is still fully alive: the
+        // native Metal backend asserts if its device tears down during static
+        // destruction while a model is still loaded (upstream ggml constraint).
+        LocalSpeechEngine.shared.unloadModelSynchronously()
+        TextreamService.shared.saveDraft()
+        ScriptQueue.shared.syncEdits()   // flush vault edits before dying
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -247,6 +265,10 @@ struct TextreamApp: App {
                         NSWorkspace.shared.open(url)
                     }
                 }
+                Button("Keyboard Shortcuts") {
+                    KeyboardShortcutsWindowController.shared.show()
+                }
+                .keyboardShortcut("/", modifiers: .command)
             }
         }
     }

@@ -68,7 +68,8 @@ class NotchOverlayController: NSObject {
     /// The Classic and Voice-Activated reading position and the look-around
     /// scroll, shared by every prompter screen of the session (overlay and
     /// External display).
-    let scrollProgress = SharedScrollProgress()
+    /// One clock for local and upstream code: see PrompterPlayback.
+    var scrollProgress: SharedScrollProgress { speechRecognizer.playback.shared }
     let overlayContent = OverlayContent()
     var onComplete: (() -> Void)?
     var onNextPage: (() -> Void)?
@@ -91,6 +92,7 @@ class NotchOverlayController: NSObject {
         forceClose()
         // Before any view is made: a new session starts at word 0, unpaused.
         scrollProgress.resetForNewSession()
+        speechRecognizer.playback.positionRevision &+= 1
         observeDismiss()
 
         // Populate overlay content
@@ -151,6 +153,7 @@ class NotchOverlayController: NSObject {
 
     func updateContent(text: String, hasNextPage: Bool) {
         let normalized = splitTextIntoWords(text)
+        speechRecognizer.playback.seek(to: 0)
 
         // Fully reset speech state for new page
         speechRecognizer.recognizedCharCount = 0
@@ -299,6 +302,7 @@ class NotchOverlayController: NSObject {
 
         panel.orderFrontRegardless()
         self.panel = panel
+        panel.makeKey()
 
         // Start mouse tracking for follow-mouse mode
         if settings.notchDisplayMode == .followMouse {
@@ -348,6 +352,7 @@ class NotchOverlayController: NSObject {
 
         panel.orderFrontRegardless()
         self.panel = panel
+        panel.makeKey()
 
         startCursorTracking()
         installKeyMonitor()
@@ -386,6 +391,7 @@ class NotchOverlayController: NSObject {
         panel.setFrame(screenFrame, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
+        panel.makeKey()
 
         installKeyMonitor()
     }
@@ -427,6 +433,7 @@ class NotchOverlayController: NSObject {
 
         panel.orderFrontRegardless()
         self.panel = panel
+        panel.makeKey()
 
         installKeyMonitor()
     }
@@ -462,6 +469,18 @@ class NotchOverlayController: NSObject {
         removeEscMonitor()
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            let isReadingWindow = event.window is PrompterPanel || NSApp.keyWindow is PrompterPanel
+            if isReadingWindow, let command = PrompterKeyboardShortcuts.command(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+                TextreamService.shared.navigatePrompter(command)
+                return nil
+            }
+            if isReadingWindow, let action = PrompterKeyboardShortcuts.action(
+                keyCode: event.keyCode, modifiers: event.modifierFlags,
+                characters: event.charactersIgnoringModifiers
+            ) {
+                self.perform(action)
+                return nil
+            }
             if event.keyCode == 53 { // ESC
                 if self.overlayContent.showPagePicker {
                     self.overlayContent.showPagePicker = false
@@ -471,6 +490,30 @@ class NotchOverlayController: NSObject {
                 return nil
             }
             return event
+        }
+    }
+
+    /// Keyboard equivalents of the reading window's control buttons.
+    private func perform(_ action: PrompterAction) {
+        switch action {
+        case .togglePlayback:
+            if NotchSettings.shared.listeningMode == .classic {
+                speechRecognizer.playback.isPaused.toggle()
+            } else if speechRecognizer.isListening || speechRecognizer.isStarting {
+                speechRecognizer.stop()
+            } else {
+                speechRecognizer.resume()
+            }
+        case .nextPage:
+            guard overlayContent.hasNextPage else { return }
+            speechRecognizer.shouldAdvancePage = true
+        case .previousPage:
+            TextreamService.shared.goToPreviousPage()
+        case .showPagePicker:
+            // Fullscreen output has no page picker to show.
+            guard overlayContent.pageCount > 1,
+                  NotchSettings.shared.overlayMode != .fullscreen else { return }
+            overlayContent.showPagePicker.toggle()
         }
     }
 
@@ -729,6 +772,19 @@ struct NotchOverlayView: View {
     // Timer-based scroll for classic & silence-paused modes. The position
     // itself is scrollProgress, shared with the External display.
     @State private var scrollHoldID = UUID()
+    // Timer-based scroll for classic & silence-paused modes
+    private var timerWordProgress: Double {
+        get { speechRecognizer.playback.wordProgress }
+        nonmutating set { speechRecognizer.playback.wordProgress = newValue }
+    }
+    private var isPaused: Bool {
+        get { speechRecognizer.playback.isPaused }
+        nonmutating set { speechRecognizer.playback.isPaused = newValue }
+    }
+    private var isUserScrolling: Bool {
+        get { speechRecognizer.playback.isUserScrolling }
+        nonmutating set { speechRecognizer.playback.isUserScrolling = newValue }
+    }
     private let scrollTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
 
     // Auto next page countdown
@@ -935,8 +991,9 @@ struct NotchOverlayView: View {
                 onWordTap: { charOffset in
                     if listeningMode == .wordTracking {
                         speechRecognizer.jumpTo(charOffset: charOffset)
+                        speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                     } else {
-                        scrollProgress.jump(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
+                        speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                     }
                 },
                 onManualScroll: { scrolling, newProgress in
@@ -950,6 +1007,8 @@ struct NotchOverlayView: View {
                 smoothWordProgress: scrollProgress.wordProgress,
                 isListening: isEffectivelyListening,
                 readingPosition: NotchSettings.shared.readingPosition,
+                navigationRevision: speechRecognizer.playback.positionRevision,
+                handlesNavigation: { !TextreamService.shared.externalDisplayController.isShowing },
                 paragraphBreakBeforeWordIndices: NotchSettings.shared.showParagraphDividers
                     ? content.paragraphBreakBeforeWordIndices
                     : [],
@@ -1001,6 +1060,8 @@ struct NotchOverlayView: View {
                 } else {
                     Spacer(minLength: 0)
                 }
+
+                PrompterNavigationControls()
 
                 if content.pageCount > 1 {
                     if hasNextPage {
@@ -1298,6 +1359,19 @@ struct FloatingOverlayView: View {
     // Timer-based scroll for classic & silence-paused modes. The position
     // itself is scrollProgress, shared with the External display.
     @State private var scrollHoldID = UUID()
+    // Timer-based scroll for classic & silence-paused modes
+    private var timerWordProgress: Double {
+        get { speechRecognizer.playback.wordProgress }
+        nonmutating set { speechRecognizer.playback.wordProgress = newValue }
+    }
+    private var isPaused: Bool {
+        get { speechRecognizer.playback.isPaused }
+        nonmutating set { speechRecognizer.playback.isPaused = newValue }
+    }
+    private var isUserScrolling: Bool {
+        get { speechRecognizer.playback.isUserScrolling }
+        nonmutating set { speechRecognizer.playback.isUserScrolling = newValue }
+    }
     private let scrollTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
 
     private var listeningMode: ListeningMode {
@@ -1429,8 +1503,9 @@ struct FloatingOverlayView: View {
                 onWordTap: { charOffset in
                     if listeningMode == .wordTracking {
                         speechRecognizer.jumpTo(charOffset: charOffset)
+                        speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                     } else {
-                        scrollProgress.jump(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
+                        speechRecognizer.playback.seek(to: ScrollProgressMath.wordProgress(forCharOffset: charOffset, words: words))
                     }
                 },
                 onManualScroll: { scrolling, newProgress in
@@ -1444,6 +1519,8 @@ struct FloatingOverlayView: View {
                 smoothWordProgress: scrollProgress.wordProgress,
                 isListening: isEffectivelyListening,
                 readingPosition: NotchSettings.shared.readingPosition,
+                navigationRevision: speechRecognizer.playback.positionRevision,
+                handlesNavigation: { !TextreamService.shared.externalDisplayController.isShowing },
                 paragraphBreakBeforeWordIndices: NotchSettings.shared.showParagraphDividers
                     ? content.paragraphBreakBeforeWordIndices
                     : [],
@@ -1481,6 +1558,8 @@ struct FloatingOverlayView: View {
                 } else {
                     Spacer()
                 }
+
+                PrompterNavigationControls()
 
                 if !followingCursor && content.pageCount > 1 {
                     if hasNextPage {

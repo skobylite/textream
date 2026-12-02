@@ -57,6 +57,13 @@ final class AppModel {
     /// Last Mac address used, so reconnecting is one tap.
     var macAddress: String { didSet { defaults.set(macAddress, forKey: Key.macAddress) } }
 
+    /// Empty string means Automatic (external microphone first).
+    var microphoneUID: String {
+        didSet {
+            (microphoneUID.isEmpty ? MicrophoneSelection.automatic : .port(uid: microphoneUID)).save(to: defaults)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         script = defaults.string(forKey: Key.script) ?? Self.sampleScript
@@ -88,6 +95,7 @@ final class AppModel {
         let savedOpacity = defaults.double(forKey: Key.overlayOpacity)
         overlayOpacity = savedOpacity > 0 ? savedOpacity : 0.52
         macAddress = defaults.string(forKey: Key.macAddress) ?? ""
+        microphoneUID = defaults.string(forKey: MicrophoneSelection.defaultsKey) ?? ""
         if let savedLocale = defaults.string(forKey: Key.speechLocale), !savedLocale.isEmpty {
             speechLocaleIdentifier = savedLocale
         } else {

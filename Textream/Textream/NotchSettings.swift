@@ -315,16 +315,38 @@ enum ListeningMode: String, CaseIterable, Identifiable {
 
 // MARK: - Speech Engine
 
-/// The speech engine for Word Tracking. For now only the launch argument
-/// -speechEngine speechTranscriber selects the new engine. There is no
-/// picker in Settings yet.
 enum SpeechEngine: String, CaseIterable, Identifiable {
     /// Today's engine (SFSpeechRecognizer).
     case apple
+    /// A custom on-device model (transcribe.cpp).
+    case local
     /// Apple's SpeechTranscriber: macOS 26 and later, on this Mac only.
+    /// Only the launch argument -speechEngine speechTranscriber selects it.
     case speechTranscriber
 
     var id: String { rawValue }
+
+    /// The engines offered in Settings. speechTranscriber stays launch-argument only.
+    static var allCases: [SpeechEngine] { [.apple, .local] }
+
+    var label: String {
+        switch self {
+        case .apple: return "Apple Speech"
+        case .local: return "Local Model"
+        case .speechTranscriber: return "Apple SpeechTranscriber"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .apple:
+            return "Uses macOS speech recognition. Audio may be processed by Apple."
+        case .local:
+            return "Runs a custom speech model on this Mac. Audio never leaves the device."
+        case .speechTranscriber:
+            return "Apple's on-device model for macOS 26. Audio never leaves the device."
+        }
+    }
 }
 
 // MARK: - Reading Position
@@ -448,9 +470,14 @@ class NotchSettings {
         didSet { UserDefaults.standard.set(listeningMode.rawValue, forKey: "listeningMode") }
     }
 
-    /// Which speech engine drives Word Tracking.
+    /// Which speech recognition engine drives Word Tracking.
     var speechEngine: SpeechEngine {
         didSet { UserDefaults.standard.set(speechEngine.rawValue, forKey: "speechEngine") }
+    }
+
+    /// Filename of the selected custom model inside the local models directory.
+    var localModelFilename: String {
+        didSet { UserDefaults.standard.set(localModelFilename, forKey: "localModelFilename") }
     }
 
     /// Words per second for classic and silence-paused modes
@@ -582,6 +609,7 @@ class NotchSettings {
         }
         self.listeningMode = ListeningMode(rawValue: UserDefaults.standard.string(forKey: "listeningMode") ?? "") ?? .wordTracking
         self.speechEngine = SpeechEngine(rawValue: UserDefaults.standard.string(forKey: "speechEngine") ?? "") ?? .apple
+        self.localModelFilename = UserDefaults.standard.string(forKey: "localModelFilename") ?? ""
         let savedSpeed = UserDefaults.standard.double(forKey: "scrollSpeed")
         self.scrollSpeed = savedSpeed > 0 ? savedSpeed : 3
         self.hideFromScreenShare = UserDefaults.standard.object(forKey: "hideFromScreenShare") as? Bool ?? true

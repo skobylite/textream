@@ -18,8 +18,8 @@ private let minimumPeekOffset: CGFloat = 8
 
 // MARK: - CJK-aware word splitting
 
-extension Unicode.Scalar {
-    var isCJK: Bool {
+private extension Unicode.Scalar {
+    var wrapsIndividually: Bool {
         let v = value
         return (v >= 0x4E00 && v <= 0x9FFF)    // CJK Unified Ideographs
             || (v >= 0x3400 && v <= 0x4DBF)    // CJK Extension A
@@ -27,28 +27,52 @@ extension Unicode.Scalar {
             || (v >= 0xF900 && v <= 0xFAFF)    // CJK Compatibility Ideographs
             || (v >= 0x3040 && v <= 0x309F)    // Hiragana
             || (v >= 0x30A0 && v <= 0x30FF)    // Katakana
-            || (v >= 0xAC00 && v <= 0xD7AF)    // Hangul Syllables
     }
 }
 
-/// Splits text into display-ready words. CJK characters (Chinese, Japanese, Korean)
-/// are split into individual characters so the flow layout can wrap them properly.
+/// Splits text into display-ready words. Chinese and Japanese characters can
+/// wrap individually. Korean text follows the whitespace boundaries in the script.
 func splitTextIntoWords(_ text: String) -> [String] {
-    let tokens = text.replacingOccurrences(of: "\n", with: " ")
+    wordsInPromptText(separatingBracketCues(in: text))
+}
+
+private func separatingBracketCues(in text: String) -> String {
+    guard text.contains("[") else { return text }
+    let ranges = SpeechTextAlignment.annotationRanges(in: text)
+    guard !ranges.isEmpty else { return text }
+
+    var result = ""
+    var cursor = text.startIndex
+    var offset = 0
+    for range in ranges {
+        let start = text.index(cursor, offsetBy: range.lowerBound - offset)
+        let end = text.index(start, offsetBy: range.count)
+        result += text[cursor..<start]
+        result += " "
+        result += text[start..<end]
+        result += " "
+        cursor = end
+        offset = range.upperBound
+    }
+    result += text[cursor...]
+    return result
+}
+
+private func wordsInPromptText(_ text: String) -> [String] {
+    let tokens = text
         .split(omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
         .map { String($0) }
 
     var result: [String] = []
     for token in tokens {
-        guard token.unicodeScalars.contains(where: { $0.isCJK }) else {
+        guard token.unicodeScalars.contains(where: \.wrapsIndividually) else {
             result.append(token)
             continue
         }
-        // Token contains CJK characters — split each CJK char individually;
-        // consecutive non-CJK chars (e.g. Latin letters, digits) stay grouped.
+        // Keep consecutive characters that don't wrap individually together.
         var buffer = ""
         for char in token {
-            if char.unicodeScalars.first.map({ $0.isCJK }) == true {
+            if char.unicodeScalars.first?.wrapsIndividually == true {
                 if !buffer.isEmpty {
                     result.append(buffer)
                     buffer = ""
@@ -68,7 +92,7 @@ func splitTextIntoWords(_ text: String) -> [String] {
 /// Returns the word indices that begin a new paragraph. Consecutive and
 /// whitespace-only lines collapse into a single visual separator.
 func paragraphBreakWordIndices(in text: String) -> Set<Int> {
-    let normalizedLineEndings = text
+    let normalizedLineEndings = separatingBracketCues(in: text)
         .replacingOccurrences(of: "\r\n", with: "\n")
         .replacingOccurrences(of: "\r", with: "\n")
     let lines = normalizedLineEndings.split(
@@ -82,7 +106,7 @@ func paragraphBreakWordIndices(in text: String) -> Set<Int> {
     var hasPendingBreak = false
 
     for (index, line) in lines.enumerated() {
-        let lineWords = splitTextIntoWords(String(line))
+        let lineWords = wordsInPromptText(String(line))
         if !lineWords.isEmpty {
             if hasContent && hasPendingBreak {
                 result.insert(wordCount)
@@ -150,6 +174,13 @@ struct ShownOffsetEffect: GeometryEffect {
     }
 }
 
+struct FullWordYPreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
+    }
+}
+
 // MARK: - Teleprompter
 
 struct SpeechScrollView: View {
@@ -171,6 +202,9 @@ struct SpeechScrollView: View {
 
     var isListening: Bool = true
     var readingPosition: ReadingPosition = .centered
+    var centerSmoothScrolling: Bool = false
+    var navigationRevision: Int = 0
+    var handlesNavigation: () -> Bool = { false }
     /// Optional preview-only transition. Live overlays keep their existing behavior.
     var readingPositionTransitionDuration: Double? = nil
     var paragraphBreakBeforeWordIndices: Set<Int> = []
@@ -180,7 +214,8 @@ struct SpeechScrollView: View {
     var sharedProgress: SharedScrollProgress? = nil
     @State private var scrollOffset: CGFloat = 0
     @State private var manualOffset: CGFloat = 0
-    @State private var wordYPositions: [Int: CGFloat] = [:]
+    @State private var measuredWordYPositions: [Int: CGFloat] = [:]
+    @State private var fullWordYPositions: [Int: CGFloat] = [:]
     @State private var containerHeight: CGFloat = 0
     @State private var isUserScrolling: Bool = false
     @State private var stableTopLineCenter: CGFloat?
@@ -217,6 +252,12 @@ struct SpeechScrollView: View {
     /// only writes this value. Its onChange ends the look-around with the
     /// current highlight and layout.
     @State private var firedGlideBackTimer = 0
+
+    private var wordYPositions: [Int: CGFloat] {
+        // Visible-row preferences can arrive one frame after an explicit jump.
+        // The complete layout is stable even while those measurements catch up.
+        PromptNavigation.positionsForTracking(layout: fullWordYPositions, measured: measuredWordYPositions)
+    }
 
     private var readingPositionTransitionAnimation: Animation? {
         guard let duration = readingPositionTransitionDuration, duration > 0 else {
@@ -273,8 +314,11 @@ struct SpeechScrollView: View {
                 scrollOffset: scrollOffset + manualOffset,
                 viewportHeight: geo.size.height
             )
+            .onPreferenceChange(FullWordYPreferenceKey.self) { positions in
+                fullWordYPositions = positions
+            }
             .onPreferenceChange(WordYPreferenceKey.self) { positions in
-                let wasEmpty = wordYPositions.isEmpty
+                let wasEmpty = measuredWordYPositions.isEmpty
                 let widthChanged = abs(anchoredLayoutWidth - geo.size.width) > 0.5
                 let paragraphLayoutChanged = anchoredParagraphBreakBeforeWordIndices
                     != paragraphBreakBeforeWordIndices
@@ -288,7 +332,7 @@ struct SpeechScrollView: View {
                     layoutWidth = geo.size.width
                 }
                 captureStableLineMetrics(from: positions)
-                wordYPositions = positions
+                measuredWordYPositions = positions
                 // Re-anchor after a page switch or any live layout reflow. Keep
                 // the stable vertical metrics during width changes: the visible
                 // preference values may be culled from the middle of the text.
@@ -358,6 +402,7 @@ struct SpeechScrollView: View {
                     recalculateTracking(containerHeight: containerHeight)
                 }
             }
+            .background(navigationHooks)
             .onChange(of: smoothWordProgress) { _, _ in
                 // Also while paused: the shared position can move from a tap
                 // on another screen, and this screen follows it.
@@ -398,7 +443,8 @@ struct SpeechScrollView: View {
             .onChange(of: words) { _, _ in
                 scrollOffset = initialScrollOffset(containerHeight: containerHeight)
                 manualOffset = 0
-                wordYPositions = [:]
+                measuredWordYPositions = [:]
+                fullWordYPositions = [:]
                 stableTopLineCenter = nil
                 stableLineAdvance = nil
                 allowsNextBackwardTrackingUpdate = false
@@ -608,8 +654,8 @@ struct SpeechScrollView: View {
     private func initialScrollOffset(containerHeight: CGFloat) -> CGFloat {
         switch readingPosition {
         case .centered:
-            let lineHeight = font.pointSize * 1.4
-            return containerHeight * 0.5 - lineHeight * 0.5
+            let lineHeight = ceil(font.ascender - font.descender + font.leading)
+            return PromptNavigation.centeredOffset(wordY: lineHeight * 0.5, viewportHeight: containerHeight)
         case .nearTop:
             return 0
         }
@@ -1019,6 +1065,54 @@ struct SpeechScrollView: View {
     /// half of word 3). The highlight at the start of word 4 gives 4.
     private var trackingProgress: Double {
         trackingProgress(atCharCount: highlightedCharCount)
+    }
+
+    /// The two keyboard-navigation observers, on an empty background view.
+    /// They are not in body's own modifier chain, which is at the
+    /// type-checker's limit.
+    private var navigationHooks: some View {
+        Color.clear
+            .onChange(of: navigationRevision) { _, _ in
+                manualOffset = 0
+                isUserScrolling = false
+                allowsNextBackwardTrackingUpdate = true
+                recalculateTracking(containerHeight: containerHeight)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .navigatePrompter)) { notification in
+                handleNavigation(notification)
+            }
+    }
+
+    /// Keyboard navigation (1.8.0). A function, not a closure in body: the
+    /// body's modifier chain is at the type-checker's limit.
+    private func handleNavigation(_ notification: Notification) {
+        guard handlesNavigation(),
+              let command = notification.object as? PromptNavigationCommand else { return }
+        let last = max(0, words.count - 1)
+        let active = smoothScroll ? Int(smoothWordProgress) : activeWordIndex()
+        let current = min(last, active)
+        let target = PromptNavigation.targetWord(
+            for: command, currentWord: current, viewportHeight: containerHeight,
+            wordPositions: fullWordYPositions, words: words
+        )
+        var charOffset = 0
+        for word in words.prefix(target) { charOffset += word.count + 1 }
+        manualOffset = 0
+        isUserScrolling = false
+        allowsNextBackwardTrackingUpdate = true
+        onWordTap?(charOffset)
+        repositionTracking(toWordIndex: target, charCount: charOffset)
+    }
+
+    /// The index of the word at the highlight. Keyboard navigation (1.8.0) uses it.
+    private func activeWordIndex() -> Int {
+        var offset = 0
+        for (i, word) in words.enumerated() {
+            let end = offset + word.count
+            if highlightedCharCount <= end { return i }
+            offset = end + 1
+        }
+        return max(0, words.count - 1)
     }
 
     /// The words read at highlight `charCount`, as trackingProgress.
@@ -1669,7 +1763,9 @@ struct WordFlowLayout: View {
         let paragraphKey = paragraphBreakBeforeWordIndices.sorted()
             .map(String.init)
             .joined(separator: ",")
-        let key = "\(words.count)|\(words.first ?? "")|\(words.last ?? "")|"
+        // The whole word list is in the key: two scripts with the same
+        // length, first word and last word must not share a layout.
+        let key = "\(words.count)|\(words.hashValue)|"
             + "\(font.fontName)|\(font.pointSize)|\(Int(containerWidth))|\(paragraphKey)"
         if let cached = Self._layoutCache[key] {
             return cached
@@ -1785,6 +1881,12 @@ struct WordFlowLayout: View {
             return rowHeight + (beginsParagraph ? paragraphDividerExtraSpacing : 0)
         }
         let totalContentHeight = max(0, lineTop(totalLines) - lineSpacing)
+        let fullWordPositions = Dictionary(uniqueKeysWithValues: lines.enumerated().flatMap { lineIndex, line in
+            let beginsParagraph = paragraphPrefixCounts[lineIndex + 1] > paragraphPrefixCounts[lineIndex]
+            let center = lineTop(lineIndex) + rowHeight * 0.5
+                + (beginsParagraph ? paragraphDividerExtraSpacing : 0)
+            return line.map { ($0.id, center) }
+        })
 
         // Determine visible range of lines
         let canCull = viewportHeight > 0 && totalLines > 0
@@ -1872,6 +1974,7 @@ struct WordFlowLayout: View {
         }
         .frame(maxWidth: .infinity, alignment: rtl ? .trailing : .leading)
         .coordinateSpace(name: "flowLayout")
+        .preference(key: FullWordYPreferenceKey.self, value: fullWordPositions)
     }
 
     private func wordView(for item: WordItem, isNextWord: Bool) -> some View {

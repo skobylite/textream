@@ -150,6 +150,11 @@ final class SharedScrollProgress {
         holdOwner = nil
     }
 
+    /// Ends the hold of any screen. For callers that do not track an owner.
+    func endAnyHold() {
+        if holdOwner != nil { holdOwner = nil }
+    }
+
     /// A tap sets the word and ends any hold.
     func jump(to progress: Double) {
         wordProgress = progress
